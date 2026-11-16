@@ -3,3 +3,10 @@ node_modules/
 *.log
 .DS_Store
 uploads/
+
+# Tesseract OCR language data (downloaded on first use)
+.ocr-cache/
+
+# Local-only: production data backups and one-off maintenance scripts
+database/backups/
+database/maintenance/

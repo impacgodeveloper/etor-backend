@@ -1,6 +1,6 @@
 import jwt from "jsonwebtoken";
 import { tenantDb } from "../utils/tenantDb.js";
-import { getTenantBlock } from "../utils/tenantAccess.js";
+import { getTenantBlock, tenantExists } from "../utils/tenantAccess.js";
 
 export const authenticate = async (req, res, next) => {
   try {
@@ -21,15 +21,27 @@ export const authenticate = async (req, res, next) => {
 
     // Tenant Schema
     req.tenantSchema = decoded.tenant_schema;
-
-    // Trial/suspension is enforced per tenant route by enforceTenantAccess.
-    next();
   } catch (err) {
     return res.status(401).json({
       success: false,
       message: "Invalid or expired token",
     });
   }
+
+  // A token issued for a tenant that has since been renamed or removed is no
+  // longer valid — 401 makes both apps return to the login screen.
+  if (req.tenantSchema) {
+    try {
+      if (!(await tenantExists(req.tenantSchema))) {
+        return res.status(401).json({ success: false, code: "TENANT_NOT_FOUND", message: "Your session has expired. Please sign in again." });
+      }
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  // Trial/suspension is enforced per tenant route by enforceTenantAccess.
+  next();
 };
 
 const PLATFORM_ROLE = "platform_super_admin";

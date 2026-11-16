@@ -54,7 +54,7 @@
 // } from "./src/controllers/employee.controller.js";
 // import {
 //   getTeam, addTeamMember, updateTeamMember, deleteTeamMember,
-//   getLeads, createLead, updateLead, deleteLead, addLeadNote, uploadLeadDocument, convertLeadToBooking, getBookings,
+//   getLeads, createLead, updateLead, deleteLead, addLeadNote, deleteLeadNote, uploadLeadDocument, convertLeadToBooking, getBookings,
 // } from "./src/controllers/sales.controller.js";
 // import {
 //   getMyExpenses, getTeamExpenses, getAllExpenses,
@@ -388,6 +388,7 @@ import { dirname, join } from "path";
 
 // ── Middleware ───────────────────────────────────────────────
 import { authStaff, authPartner } from "./src/middleware/auth.js";
+import { requireUploadAccess, redactTokenInUrl } from "./src/middleware/uploadsAuth.js";
 import { authenticatePlatform } from "./src/middleware/platformAuth.js";
 import { errorHandler, notFound } from "./src/middleware/errorHandler.js";
 import { pool } from "./src/config/supabase.js";
@@ -437,6 +438,7 @@ import {
   getDfmsCows,
 } from "./src/controllers/cow.controller.js";
 import { getDashboardStats } from "./src/controllers/dashboard.controller.js";
+import { extractPlotDocument } from "./src/controllers/ocr.controller.js";
 import {
   getAdminNotifications, getAdminNotificationCount,
   markAdminNotificationRead, markAllAdminNotificationsRead,
@@ -449,7 +451,7 @@ import {
 } from "./src/controllers/employee.controller.js";
 import {
   getTeam, addTeamMember, updateTeamMember, deleteTeamMember,
-  getLeads, createLead, updateLead, deleteLead, addLeadNote, uploadLeadDocument, convertLeadToBooking, getBookings,
+  getLeads, createLead, updateLead, deleteLead, addLeadNote, deleteLeadNote, uploadLeadDocument, convertLeadToBooking, getBookings,
 } from "./src/controllers/sales.controller.js";
 import {
   getMyExpenses, getTeamExpenses, getAllExpenses,
@@ -519,6 +521,8 @@ app.use(cors(_corsOptions));
 
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+// File URLs carry ?token=<JWT>; keep it out of the request log.
+morgan.token("url", (req) => redactTokenInUrl(req.originalUrl || req.url));
 app.use(morgan("dev"));
 app.use(realtimeEvents);
 
@@ -540,10 +544,12 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
-// Serve uploaded files (documents, avatars, receipts, leads)
+// Serve uploaded files (documents, avatars, receipts, leads) — only to a
+// signed-in user of the tenant that owns the folder (see uploadsAuth.js).
 // "?download" asks the browser to save the file instead of opening it.
 app.use(
   "/uploads",
+  requireUploadAccess,
   (req, res, next) => {
     if (req.query.download !== undefined) res.attachment(req.path.split("/").pop());
     next();
@@ -653,6 +659,10 @@ app.post("/api/sales/leads", authStaff, createLead);
 app.put("/api/sales/leads/:id", authStaff, updateLead);
 app.delete("/api/sales/leads/:id", authStaff, deleteLead);
 app.post("/api/sales/leads/:id/notes", authStaff, addLeadNote);
+app.delete("/api/sales/leads/:id/notes/:noteId", authStaff, deleteLeadNote);
+
+// OCR: read a plot document (PDF/photo) and return fields to pre-fill the Add Plot form.
+app.post("/api/ocr/plot-document", authStaff, upload.single("file"), extractPlotDocument);
 app.post("/api/sales/leads/:id/document", authStaff, upload.single("file"), uploadLeadDocument);
 app.post("/api/sales/leads/:id/convert", authStaff, convertLeadToBooking);
 app.get("/api/sales/bookings", authStaff, getBookings);

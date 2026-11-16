@@ -743,22 +743,58 @@ export const deleteLead = async (req, res, next) => {
 };
 
 // POST /api/sales/leads/:id/notes
+// Activity types the Sales screen can log by hand ("status_change" entries are
+// written by the app itself when the status changes / a lead is booked).
+const NOTE_TYPES = ["note", "call", "whatsapp", "site_visit", "meeting", "status_change"];
+
 export const addLeadNote = async (req, res, next) => {
   try {
     const db = tenantDb(req);
 
     const { id } = req.params;
-    const { type, text, author } = req.body;
-    if (!text) return res.status(400).json({ success: false, message: "text is required" });
+    const { type, author } = req.body;
+    const text = typeof req.body.text === "string" ? req.body.text.trim() : "";
+    if (!text) return res.status(400).json({ success: false, message: "Please type what happened before saving" });
+    if (text.length > 2000) return res.status(400).json({ success: false, message: "Activity note is too long (max 2000 characters)" });
+    const noteType = type || "note";
+    if (!NOTE_TYPES.includes(noteType)) return res.status(400).json({ success: false, message: `Unknown activity type "${noteType}"` });
+
+    // sales_notes has no FK in tenant schemas, so check the lead really exists.
+    const { data: lead, error: leadError } = await db.from("sales_leads").select("id").eq("id", id).maybeSingle();
+    if (leadError) throw leadError;
+    if (!lead) return res.status(404).json({ success: false, message: "Lead not found" });
 
     const { data, error } = await db
       .from("sales_notes")
-      .insert([{ lead_id: id, type: type || "note", text, author: author || "Admin" }])
+      .insert([{ lead_id: id, type: noteType, text, author: (author || "").trim() || "Admin" }])
       .select("*")
       .single();
     if (error) throw error;
 
     res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// DELETE /api/sales/leads/:id/notes/:noteId — remove a mistaken activity entry.
+// Automatic "status_change" entries are the lead's audit trail and can't be removed.
+export const deleteLeadNote = async (req, res, next) => {
+  try {
+    const db = tenantDb(req);
+    const { id, noteId } = req.params;
+
+    const { data: note, error: fetchError } = await db
+      .from("sales_notes").select("id, type").eq("id", noteId).eq("lead_id", id).maybeSingle();
+    if (fetchError) throw fetchError;
+    if (!note) return res.status(404).json({ success: false, message: "Activity entry not found" });
+    if (note.type === "status_change") {
+      return res.status(400).json({ success: false, message: "Status-change history can't be deleted" });
+    }
+
+    const { error } = await db.from("sales_notes").delete().eq("id", noteId).eq("lead_id", id);
+    if (error) throw error;
+    res.status(200).json({ success: true, message: "Activity entry deleted" });
   } catch (err) {
     next(err);
   }
