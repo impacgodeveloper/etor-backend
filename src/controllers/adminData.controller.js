@@ -308,6 +308,8 @@
 //   return date.toLocaleDateString("en-IN", { month: "short", day: "numeric" });
 // }
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor, parseListParams, paginationConfig, buildPagination, paginateSql, makeCursorBind, ListQueryError } from "../utils/pagination.js";
+import { pool } from "../config/supabase.js";
 import { partnerInTenant, plotInTenant, unknownPartner } from "../utils/tenantRefs.js";
 
 // ============================================================
@@ -315,22 +317,24 @@ import { partnerInTenant, plotInTenant, unknownPartner } from "../utils/tenantRe
 // ============================================================
 
 // GET /api/admin/notifications
-export const getAdminNotifications = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("admin_notifications")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(50);
-    if (error) throw error;
-    const enriched = (data || []).map((n) => ({ ...n, time: _timeAgo(n.created_at) }));
-    res.status(200).json({ success: true, count: enriched.length, data: enriched });
-  } catch (err) {
-    next(err);
-  }
+const ADMIN_NOTIF_SPEC = {
+  db: tenantDb, table: "admin_notifications", select: "*",
+  legacyMax: 50, // this endpoint always returned the latest 50; un-paged calls keep that
+  filters: {
+    is_read: { type: "bool" }, type: {}, partner_id: { type: "uuid" },
+    dateFrom: { col: "created_at", type: "dateFrom" }, dateTo: { col: "created_at", type: "dateTo" },
+  },
+  search: ["title", "message", "partner_name"],
+  sortable: { created_at: "created_at" },
+  defaultSort: { col: "created_at", dir: "desc" },
+  pageSize: { default: 30, max: 100 },
+  keyset: { col: "created_at", colType: "timestamptz", dir: "desc" },
+  schema: (req) => req.tenantSchema,
+  columns: "id, title, message, type, partner_id, partner_name, data, is_read, created_at",
+  transform: (rows) => rows.map((n) => ({ ...n, time: _timeAgo(n.created_at) })),
 };
+export const getAdminNotifications = (req, res, next) =>
+  wantsCursor(req.query) ? runKeysetList(req, res, next, ADMIN_NOTIF_SPEC) : runList(req, res, next, ADMIN_NOTIF_SPEC);
 
 // GET /api/admin/notifications/count
 export const getAdminNotificationCount = async (req, res, next) => {
@@ -385,16 +389,17 @@ export const markAllAdminNotificationsRead = async (req, res, next) => {
 // ============================================================
 
 // GET /api/admin/requests/visits
-export const getAdminVisitRequests = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("visit_schedules")
-      .select("*, partners:partner_id(name, email, phone)")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    const mapped = (data || []).map((v) => ({
+export const getAdminVisitRequests = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "visit_schedules", select: "*, partners:partner_id(name, email, phone)",
+    filters: {
+      status: {}, visit_type: {}, partner_id: { type: "uuid" },
+      dateFrom: { col: "visit_date", type: "dateFrom" }, dateTo: { col: "visit_date", type: "dateTo" },
+    },
+    search: ["notes", "visit_type", "status", "admin_note"],
+    sortable: { created_at: "created_at", visit_date: "visit_date", status: "status" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    transform: (rows) => rows.map((v) => ({
       id: v.id,
       partner_id: v.partner_id,
       partner_name: v.partners?.name || "Unknown",
@@ -408,12 +413,8 @@ export const getAdminVisitRequests = async (req, res, next) => {
       admin_note: v.admin_note,
       created_at: v.created_at,
       time: _timeAgo(v.created_at),
-    }));
-    res.status(200).json({ success: true, count: mapped.length, data: mapped });
-  } catch (err) {
-    next(err);
-  }
-};
+    })),
+  });
 
 // PATCH /api/admin/requests/visits/:id
 export const updateAdminVisitRequest = async (req, res, next) => {
@@ -459,16 +460,17 @@ export const updateAdminVisitRequest = async (req, res, next) => {
 // ============================================================
 
 // GET /api/admin/requests/transfers
-export const getAdminTransferRequests = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("ownership_transfers")
-      .select("*, partners:from_partner_id(name, email, phone)")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    const mapped = (data || []).map((t) => ({
+export const getAdminTransferRequests = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "ownership_transfers", select: "*, partners:from_partner_id(name, email, phone)",
+    filters: {
+      status: {}, asset_type: {}, from_partner_id: { type: "uuid" },
+      dateFrom: { col: "created_at", type: "dateFrom" }, dateTo: { col: "created_at", type: "dateTo" },
+    },
+    search: ["reason", "asset_id", "admin_note", "status"],
+    sortable: { created_at: "created_at", status: "status" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    transform: (rows) => rows.map((t) => ({
       id: t.id,
       from_partner_id: t.from_partner_id,
       partner_name: t.partners?.name || "Unknown",
@@ -480,12 +482,8 @@ export const getAdminTransferRequests = async (req, res, next) => {
       admin_note: t.admin_note,
       created_at: t.created_at,
       time: _timeAgo(t.created_at),
-    }));
-    res.status(200).json({ success: true, count: mapped.length, data: mapped });
-  } catch (err) {
-    next(err);
-  }
-};
+    })),
+  });
 
 // PATCH /api/admin/requests/transfers/:id
 export const updateAdminTransferRequest = async (req, res, next) => {
@@ -529,34 +527,69 @@ export const updateAdminTransferRequest = async (req, res, next) => {
 // GET /api/admin/requests/support  — one entry per partner (latest message preview)
 export const getAdminSupportMessages = async (req, res, next) => {
   try {
-    const db = tenantDb(req);
+    const cfg = paginationConfig();
+    const p = parseListParams(req.query, {
+      defaultLimit: cfg.defaultLimit, maxLimit: cfg.maxLimit,
+      sortable: { last_message_time: "created_at" }, defaultSort: { col: "created_at", dir: "desc" },
+    });
+    const S = '"' + String(req.tenantSchema).replace(/"/g, '""') + '"';
+    const term = p.search ? "%" + p.search.replace(/[\\%_]/g, "\\$&") + "%" : null;
+    const latest =
+      "SELECT DISTINCT ON (m.partner_id) m.partner_id, p.name AS partner_name, p.email AS partner_email, " +
+      "m.message, m.is_from_admin, m.is_from_bot, m.created_at " +
+      "FROM " + S + ".support_messages m LEFT JOIN " + S + ".partners p ON p.id = m.partner_id " +
+      "ORDER BY m.partner_id, m.created_at DESC, m.id DESC";
+    const where = "WHERE ($1::text IS NULL OR t.partner_name ILIKE $1 OR t.partner_email ILIKE $1 OR t.message ILIKE $1)";
+    const dir = p.ascending ? "ASC" : "DESC";
+    const mapRow = (m) => ({
+      partner_id: m.partner_id,
+      partner_name: m.partner_name || "Unknown",
+      partner_email: m.partner_email || "",
+      last_message: m.message,
+      last_is_from_admin: m.is_from_admin === true,
+      last_is_from_bot: m.is_from_bot === true,
+      last_message_time: m.created_at,
+      time: _timeAgo(m.created_at),
+    });
 
-    const { data, error } = await db
-      .from("support_messages")
-      .select("*, partners:partner_id(name, email)")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-
-    // Group by partner_id — first occurrence per partner is the latest message
-    const map = new Map();
-    for (const m of data || []) {
-      if (!map.has(m.partner_id)) {
-        map.set(m.partner_id, {
-          partner_id: m.partner_id,
-          partner_name: m.partners?.name || "Unknown",
-          partner_email: m.partners?.email || "",
-          last_message: m.message,
-          last_is_from_admin: m.is_from_admin === true,
-          last_is_from_bot: m.is_from_bot === true,
-          last_message_time: m.created_at,
-          time: _timeAgo(m.created_at),
-        });
-      }
+    // ---- cursor mode: the shared raw-SQL keyset helper (signed cursor, bound to tenant/user/endpoint/sort/search)
+    if (p.mode === "cursor") {
+      const out = await paginateSql({
+        db: pool,
+        baseSql: "SELECT t.* FROM (" + latest + ") t " + where,
+        params: [term],
+        sortCol: "created_at", sortType: "timestamp with time zone", idCol: "partner_id", idType: "uuid",
+        ascending: p.ascending, nullable: true,
+        limit: p.limit, cursor: String(req.query.cursor ?? ""),
+        bind: makeCursorBind(req, { sortCol: "created_at", ascending: p.ascending, fingerprintInput: { q: p.search } }),
+      });
+      const data = out.rows.map(mapRow);
+      return res.status(200).json({ success: true, count: data.length, data, pagination: out.pagination });
     }
 
-    const conversations = Array.from(map.values());
-    res.status(200).json({ success: true, count: conversations.length, data: conversations });
+    // ---- offset / legacy
+    if (p.paged && cfg.maxOffset > 0 && p.offset > cfg.maxOffset) {
+      throw new ListQueryError("page is too deep for offset pagination; use cursor pagination", "OFFSET_TOO_DEEP");
+    }
+    const limit = p.paged ? p.limit : cfg.legacyMax;
+    const offset = p.paged ? p.offset : 0;
+    const [rowsRes, countRes] = await Promise.all([
+      pool.query(
+        "SELECT t.* FROM (" + latest + ") t " + where + " ORDER BY t.created_at " + dir + ", t.partner_id " + dir + " LIMIT $2 OFFSET $3",
+        [term, limit, offset]
+      ),
+      p.paged && p.withTotal ? pool.query("SELECT count(*)::int AS n FROM (" + latest + ") t " + where, [term]) : null,
+    ]);
+    const conversations = rowsRes.rows.map(mapRow);
+    const body = { success: true, count: conversations.length, data: conversations };
+    if (p.paged) {
+      body.pagination = buildPagination({
+        page: p.page, limit: p.limit, totalRecords: countRes ? countRes.rows[0].n : null, hasMore: conversations.length === p.limit,
+      });
+    }
+    res.status(200).json(body);
   } catch (err) {
+    if (err.statusCode === 400) return res.status(400).json({ success: false, message: err.message, code: err.code });
     next(err);
   }
 };

@@ -276,6 +276,7 @@
 //   }
 // };
 import { tenantDb, publicDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 import { getDirectReportIds } from "../utils/hierarchy.js";
 import { saveFile, deleteLocalFile } from "../utils/localStorage.js";
 // employee_id is usually an employee_accounts id, but has no FK constraint —
@@ -321,66 +322,64 @@ const _isCallerSuperAdmin = async (req) => {
 };
 
 // GET /api/travel-expenses/mine
-export const getMyExpenses = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("travel_expenses")
-      .select(EXPENSE_SELECT)
-      .eq("employee_id", req.user.id)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data: await _attachEmployeeInfo(req, data) });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getMyExpenses = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "travel_expenses", select: EXPENSE_SELECT,
+    filters: {
+      status: {}, category: {}, mode_of_travel: {}, employee_id: { type: "uuid" },
+      dateFrom: { col: "travel_date_from", type: "dateFrom" }, dateTo: { col: "travel_date_from", type: "dateTo" },
+    },
+    search: ["trip_purpose", "from_location", "to_location", "description"],
+    sortable: { created_at: "created_at", travel_date_from: "travel_date_from", amount: "amount", status: "status" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    transform: (rows, rq) => _attachEmployeeInfo(rq, rows),
+    // always the caller's own expenses; employee_id from the query string is ignored
+    scope: (q, rq) => q.eq("employee_id", rq.user.id),
+    filters: { ...{ status: {}, category: {}, mode_of_travel: {}, dateFrom: { col: "travel_date_from", type: "dateFrom" }, dateTo: { col: "travel_date_from", type: "dateTo" } } },
+  });
 
 // GET /api/travel-expenses/team
-export const getTeamExpenses = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data: rows, error: rowsError } = await db.from("employee_accounts").select("id, reports_to_id");
-    if (rowsError) throw rowsError;
-    const reportIds = getDirectReportIds(rows, req.user.id);
-
-    if (reportIds.length === 0) {
-      return res.status(200).json({ success: true, count: 0, data: [] });
-    }
-
-    const { data, error } = await db
-      .from("travel_expenses")
-      .select(EXPENSE_SELECT)
-      .in("employee_id", reportIds)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data: await _attachEmployeeInfo(req, data) });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getTeamExpenses = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "travel_expenses", select: EXPENSE_SELECT,
+    filters: {
+      status: {}, category: {}, mode_of_travel: {}, employee_id: { type: "uuid" },
+      dateFrom: { col: "travel_date_from", type: "dateFrom" }, dateTo: { col: "travel_date_from", type: "dateTo" },
+    },
+    search: ["trip_purpose", "from_location", "to_location", "description"],
+    sortable: { created_at: "created_at", travel_date_from: "travel_date_from", amount: "amount", status: "status" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    transform: (rows, rq) => _attachEmployeeInfo(rq, rows),
+    // only the caller's direct reports (employee_id filter can narrow within them, never widen)
+    prepare: async (rq) => {
+      const { data: rows, error } = await tenantDb(rq).from("employee_accounts").select("id, reports_to_id");
+      if (error) throw error;
+      const reportIds = getDirectReportIds(rows, rq.user.id);
+      return reportIds.length === 0 ? { empty: true } : { reportIds };
+    },
+    scope: (q, rq, ctx) => q.in("employee_id", ctx.reportIds),
+  });
 
 // GET /api/travel-expenses (super admin only)
-export const getAllExpenses = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    if (!(await _isCallerSuperAdmin(req))) {
-      return res.status(403).json({ success: false, message: "Only the super admin can view all expenses" });
-    }
-
-    const { data, error } = await db
-      .from("travel_expenses")
-      .select(EXPENSE_SELECT)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data: await _attachEmployeeInfo(req, data) });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllExpenses = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "travel_expenses", select: EXPENSE_SELECT,
+    filters: {
+      status: {}, category: {}, mode_of_travel: {}, employee_id: { type: "uuid" },
+      dateFrom: { col: "travel_date_from", type: "dateFrom" }, dateTo: { col: "travel_date_from", type: "dateTo" },
+    },
+    search: ["trip_purpose", "from_location", "to_location", "description"],
+    sortable: { created_at: "created_at", travel_date_from: "travel_date_from", amount: "amount", status: "status" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    transform: (rows, rq) => _attachEmployeeInfo(rq, rows),
+    prepare: async (rq, rs) => {
+      if (!(await _isCallerSuperAdmin(rq))) {
+        rs.status(403).json({ success: false, message: "Only the super admin can view all expenses" });
+        return false;
+      }
+      return {};
+    },
+  });
 
 // POST /api/travel-expenses (multipart/form-data, file optional)
 export const createExpense = async (req, res, next) => {

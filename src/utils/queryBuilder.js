@@ -1,3 +1,4 @@
+import { recordQuery } from "../monitoring/metrics.js";
 // Supabase-compatible query builder on top of node-postgres (pg).
 // Implements the subset of the Supabase JS client API that this project uses,
 // so all existing controllers work without modification.
@@ -124,6 +125,38 @@ const connectWithRetry = async (pool, delays = [250, 750, 1500]) => {
   }
 };
 
+// Keyset ("rows strictly after (value, id)") predicate, shared by the query builder and by raw-SQL
+// pagination (utils/pagination.js paginateSql). Pure function: returns SQL text containing only $n
+// placeholders plus the values for them, numbered from `startIdx`; column names and cast types must come
+// from trusted server-side configuration, never from user input.
+export function buildKeysetClause(f, startIdx) {
+  let idx = startIdx;
+  const values = [];
+  const c = '"' + f.col + '"', i = '"' + f.idCol + '"';
+  const op = f.asc ? ">" : "<";
+  const sameCol = f.col === f.idCol; // sorting by the unique column itself
+  let sql;
+  if (f.value === null || f.value === undefined) {
+    // cursor row had a NULL sort value
+    const pi = "$" + idx++;
+    values.push(f.id);
+    sql = f.asc
+      ? `(${c} IS NULL AND ${i} > ${pi}::${f.idType})`
+      : `((${c} IS NULL AND ${i} < ${pi}::${f.idType}) OR ${c} IS NOT NULL)`;
+  } else if (sameCol) {
+    const pv = "$" + idx++;
+    values.push(f.value);
+    sql = `${c} ${op} ${pv}::${f.colType}`;
+  } else {
+    const pv = "$" + idx++, pi = "$" + idx++;
+    values.push(f.value, f.id);
+    const tuple = `(${c}, ${i}) ${op} (${pv}::${f.colType}, ${pi}::${f.idType})`;
+    // ASC puts NULLs last, so they still lie after the cursor; DESC puts them first (already passed)
+    sql = f.asc && f.nullable ? `(${tuple} OR ${c} IS NULL)` : tuple;
+  }
+  return { sql, values, nextIdx: idx };
+}
+
 class QueryBuilder {
   constructor(pool, schema) {
     this._pool = pool;
@@ -137,6 +170,8 @@ class QueryBuilder {
     this._updateData = null;
     this._orderCol = null;
     this._orderAsc = true;
+    this._orderThen = [];
+    this._cursorTextCol = null;
     this._limitVal = null;
     this._offsetVal = null;
     this._single = false;
@@ -215,6 +250,14 @@ class QueryBuilder {
     return this;
   }
 
+  // Lead-style status compared the way the Flutter app normalises it: trimmed and lower-cased; "converted" and
+  // "closed" count as "booked"; NULL or any unknown value counts as "new". `vals` are normalised statuses;
+  // negate=true means NOT IN. The column name must come from trusted server code, values are bound parameters.
+  normalizedStatus(col, vals, negate = false) {
+    this._filters.push({ type: "nstatus", col, vals, negate });
+    return this;
+  }
+
   like(col, pat) {
     this._filters.push({ type: "like", col, val: pat });
     return this;
@@ -228,6 +271,44 @@ class QueryBuilder {
   order(col, { ascending = true } = {}) {
     this._orderCol = col;
     this._orderAsc = ascending;
+    return this;
+  }
+
+  // Secondary sort key(s) after order(); used as a unique tie-breaker so that
+  // pages never overlap or skip rows when the primary column has duplicates.
+  thenOrder(col, { ascending = true } = {}) {
+    this._orderThen.push({ col, asc: ascending });
+    return this;
+  }
+
+  // Case-insensitive partial match of `term` against any of `cols` (text columns).
+  // LIKE wildcards in the user's term are escaped, and the value is a bound parameter.
+  search(cols, term) {
+    const t = String(term ?? "").trim();
+    if (t && Array.isArray(cols) && cols.length) {
+      this._filters.push({ type: "search", cols, val: "%" + t.replace(/[\\%_]/g, "\\$&") + "%" });
+    }
+    return this;
+  }
+
+  // Keyset (cursor) predicate: "rows strictly after (value, id) in the current sort order".
+  //   col/colType   sort column and its SQL type (e.g. "timestamp with time zone")
+  //   idCol/idType  unique tie-breaker column and type
+  //   asc           sort direction (the tie-breaker follows the same direction)
+  //   nullable      the sort column can be NULL. PostgreSQL's default null ordering is used
+  //                 (NULLs last for ASC, first for DESC) so cursor mode orders exactly like offset mode.
+  //   value         exact text of the previous row's sort value, or null when that value was NULL
+  // Both columns are compared as a row ("c","id") > ($1,$2), which PostgreSQL can answer with a
+  // single index range scan (no OFFSET, cost independent of depth).
+  keyset({ col, colType, idCol = "id", idType = "uuid", asc, nullable = false, value, id }) {
+    this._filters.push({ type: "keyset", col, colType, idCol, idType, asc, nullable, value, id });
+    return this;
+  }
+
+  // Also return the exact database text of a column as "__cursor_t" (used to build cursors
+  // without losing microsecond / numeric precision in JavaScript).
+  cursorText(col) {
+    this._cursorTextCol = col;
     return this;
   }
 
@@ -328,6 +409,19 @@ class QueryBuilder {
           }
           break;
         }
+        case "nstatus": {
+          const norm =
+            `(CASE WHEN lower(btrim(${qc})) IN ('new','contacted','site_visit','negotiation','booked','lost') THEN lower(btrim(${qc})) ` +
+            `WHEN lower(btrim(${qc})) IN ('converted','closed') THEN 'booked' ELSE 'new' END)`;
+          if (!f.vals || f.vals.length === 0) {
+            clauses.push(f.negate ? "TRUE" : "FALSE");
+          } else {
+            const ph = f.vals.map(() => `$${idx++}`).join(", ");
+            clauses.push(`${norm} ${f.negate ? "NOT IN" : "IN"} (${ph})`);
+            values.push(...f.vals);
+          }
+          break;
+        }
         case "like":
           clauses.push(`${qc} LIKE $${idx++}`);
           values.push(f.val);
@@ -336,6 +430,19 @@ class QueryBuilder {
           clauses.push(`${qc} ILIKE $${idx++}`);
           values.push(f.val);
           break;
+        case "keyset": {
+          const built = buildKeysetClause(f, idx);
+          idx = built.nextIdx;
+          values.push(...built.values);
+          clauses.push(built.sql);
+          break;
+        }
+        case "search": {
+          const ph = "$" + idx++;
+          clauses.push("(" + f.cols.map((c) => `"${c}" ILIKE ${ph}`).join(" OR ") + ")");
+          values.push(f.val);
+          break;
+        }
         case "not":
           if (f.op === "is" && f.val === null) {
             clauses.push(`${qc} IS NOT NULL`);
@@ -379,10 +486,19 @@ class QueryBuilder {
   }
 
   async _execute() {
+    const t0 = performance.now();
+    let failed = false;
     const client = await connectWithRetry(this._pool);
     try {
       // Set schema search path for this connection so unqualified names resolve correctly.
-      await client.query(`SET search_path TO "${this._schema}", public`);
+      // A pooled connection remembers which schema this builder last set on it (client.__fyiqSchema), so a
+      // repeat request for the same tenant skips the extra round trip. The tag is cleared on any failure and by
+      // code that RESETs search_path (exports); a connection that was never tagged always gets the SET.
+      if (client.__fyiqSchema !== this._schema) {
+        client.__fyiqSchema = undefined;
+        await client.query(`SET search_path TO "${this._schema}", public`);
+        client.__fyiqSchema = this._schema;
+      }
 
       const fullTable = `"${this._schema}"."${this._table}"`;
 
@@ -394,10 +510,13 @@ class QueryBuilder {
 
       return { data: null, error: { message: "Unknown operation" } };
     } catch (err) {
+      failed = true;
+      client.__fyiqSchema = undefined; // unknown connection state after an error: set the schema again next time
       console.error(`[DB] ${this._op} "${this._table}" error:`, err.message);
       return { data: null, error: { message: err.message, code: err.code } };
     } finally {
       client.release();
+      recordQuery({ op: this._op, table: this._table, ms: performance.now() - t0, error: failed });
     }
   }
 
@@ -460,10 +579,13 @@ class QueryBuilder {
       );
     }
 
-    const allCols = [mainCols, ...fwdExprs, ...revExprs].join(", ");
+    const cursorExpr = this._cursorTextCol ? [`main."${this._cursorTextCol}"::text AS "__cursor_t"`] : [];
+    const allCols = [mainCols, ...fwdExprs, ...revExprs, ...cursorExpr].join(", ");
     let sql = `SELECT ${allCols} FROM ${fullTable} main${where}`;
-    if (this._orderCol)
-      sql += ` ORDER BY main."${this._orderCol}" ${this._orderAsc ? "ASC" : "DESC"}`;
+    if (this._orderCol) {
+      const keys = [{ col: this._orderCol, asc: this._orderAsc }, ...this._orderThen];
+      sql += " ORDER BY " + keys.map((k) => `main."${k.col}" ${k.asc ? "ASC" : "DESC"}`).join(", ");
+    }
     if (this._single || this._maybeSingle) sql += " LIMIT 1";
     else if (this._limitVal) sql += ` LIMIT ${this._limitVal}`;
     if (this._offsetVal) sql += ` OFFSET ${this._offsetVal}`;

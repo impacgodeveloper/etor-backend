@@ -77,7 +77,7 @@ export const getPartnerMe = async (req, res, next) => {
     const db = tenantDb(req);
     const { data: partner, error } = await db
       .from("partners")
-      .select("*")
+      .select(PROFILE_COLUMNS)
       .eq("id", req.user.id)
       .single();
 
@@ -226,6 +226,12 @@ export const deleteAvatar = async (req, res, next) => {
     next(err);
   }
 };
+
+// Exactly the partner columns _toProfileResponse() reads (keeps the password hash and unused columns out of memory).
+const PROFILE_COLUMNS =
+  "id, name, email, phone, profile_image_url, date_of_birth, partner_code, member_since, joined_date, created_at, tier, " +
+  "address, city, state, country, pin_code, kyc_status, aadhaar_masked, pan_number, passport_status, bank_name, " +
+  "account_number_masked, ifsc_code, portfolio_value";
 
 function _toProfileResponse(p, trialInfo = {}) {
   return {

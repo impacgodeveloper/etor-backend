@@ -65,24 +65,26 @@
 //   }
 // };
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 import { partnerInTenant, plotInTenant, unknownPartner } from "../utils/tenantRefs.js";
 
 // GET /api/payments?user_id=xxx
-export const getAllPayments = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    let query = db.from("payments").select("*").order("date", { ascending: false });
-    if (req.query.user_id) query = query.eq("user_id", req.query.user_id);
-    if (req.query.plot_id) query = query.eq("plot_id", req.query.plot_id);
-
-    const { data, error } = await query;
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
+const PAYMENT_SPEC = {
+  db: tenantDb, table: "payments", select: "*",
+  filters: {
+    user_id: { type: "uuid" }, plot_id: { type: "uuid" },
+    dateFrom: { col: "date", type: "dateFrom" }, dateTo: { col: "date", type: "dateTo" },
+  },
+  search: ["description"],
+  sortable: { date: "date", amount: "amount", created_at: "created_at" },
+  defaultSort: { col: "date", dir: "desc" },
+  // cursor mode (?cursor=start|<token>): for long, growing payment histories
+  keyset: { col: "date", colType: "timestamptz", dir: "desc" },
+  schema: (req) => req.tenantSchema,
+  columns: "id, user_id, plot_id, amount, date, description, created_at",
 };
+export const getAllPayments = (req, res, next) =>
+  wantsCursor(req.query) ? runKeysetList(req, res, next, PAYMENT_SPEC) : runList(req, res, next, PAYMENT_SPEC);
 
 // Adds `delta` (may be negative, for reversals) to a plot's paid amount and
 // recomputes its balance and payment status.

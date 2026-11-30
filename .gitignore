@@ -7,6 +7,10 @@ uploads/
 # Tesseract OCR language data (downloaded on first use)
 .ocr-cache/
 
+# Generated export files (private)
+/exports/
+.deploy-backup/
+
 # Local-only: production data backups and one-off maintenance scripts
 database/backups/
 database/maintenance/

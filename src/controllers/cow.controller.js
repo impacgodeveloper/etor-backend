@@ -220,6 +220,7 @@
 //   }
 // };
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList } from "../utils/pagination.js";
 import { partnerInTenant, unknownPartner } from "../utils/tenantRefs.js";
 
 const FARM_API = process.env.FARM_API_URL || "https://dfms.impacgo.com";
@@ -287,21 +288,14 @@ export const getCowsForFarm = async (req, res, next) => {
 };
 
 // GET /api/cows  (local cows from Supabase)
-export const getAllCows = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("cows")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllCows = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "cows", select: "*",
+    search: ["tag_number", "breed", "status", "health_status"],
+    sortable: { created_at: "created_at", tag_number: "tag_number", breed: "breed", age: "age", milk_production: "milk_production" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    filters: { status: {}, health_status: {}, breed: {}, assigned_user_id: { type: "uuid" }, block_id: {} },
+  });
 
 // POST /api/cows/assign   { customer_id, cow_ids: [...] }
 export const assignCowsToCustomer = async (req, res, next) => {
@@ -445,19 +439,12 @@ export const updateCowLiveFeed = async (req, res, next) => {
 };
 
 // GET /api/cows/for-user/:userId  (admin: get Supabase cows assigned to a specific partner)
-export const getCowsForUser = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("cows")
-      .select("*")
-      .eq("assigned_user_id", req.params.userId)
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getCowsForUser = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "cows", select: "*",
+    search: ["tag_number", "breed", "status", "health_status"],
+    sortable: { created_at: "created_at", tag_number: "tag_number", breed: "breed", age: "age", milk_production: "milk_production" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    scope: (q, rq) => q.eq("assigned_user_id", rq.params.userId),
+    filters: { status: {}, health_status: {}, breed: {} },
+  });

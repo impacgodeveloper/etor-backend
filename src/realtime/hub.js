@@ -13,6 +13,8 @@ const send = (ws, message) => {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
 };
 
+let activeWss = null;
+
 export const attachRealtime = (server) => {
   const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 4 * 1024 });
 
@@ -80,7 +82,19 @@ export const attachRealtime = (server) => {
   }, HEARTBEAT_MS);
 
   wss.on("close", () => clearInterval(heartbeat));
+  activeWss = wss;
   return wss;
+};
+
+// Shutdown: tell every connected app the server is going away (code 1001) and stop the WebSocket server, so
+// open sockets do not hold the HTTP server open. Clients reconnect on their own.
+export const closeRealtime = () => {
+  if (!activeWss) return;
+  for (const client of activeWss.clients) {
+    try { client.close(1001, "Server restarting"); } catch { /* already closing */ }
+  }
+  activeWss.close();
+  activeWss = null;
 };
 
 export const publish = (filter, message) => {

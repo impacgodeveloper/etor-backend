@@ -404,7 +404,9 @@
 // };
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
+import { pool } from "../config/supabase.js";
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList } from "../utils/pagination.js";
 import { wouldCreateCycle } from "../utils/hierarchy.js";
 import { resolveAdminUserId, callerCanManageEmployee } from "./employee.controller.js";
 import { saveFile } from "../utils/localStorage.js";
@@ -424,20 +426,14 @@ import { disconnectUser } from "../realtime/hub.js";
 const TEAM_SELECT = "id, name, role_title, branch, email, phone:phone_number, commission_rate, target, reports_to_id, admin_user_id, joined_at:created_at";
 
 // GET /api/sales/team
-export const getTeam = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("employee_accounts")
-      .select(TEAM_SELECT)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getTeam = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "employee_accounts", select: TEAM_SELECT,
+    filters: { reports_to_id: { type: "uuid" }, branch: {}, role_title: {} },
+    search: ["name", "email", "role_title", "branch", "phone_number"],
+    sortable: { created_at: "created_at", name: "name", role_title: "role_title", branch: "branch" },
+    defaultSort: { col: "created_at", dir: "desc" },
+  });
 
 // POST /api/sales/team
 // A holdover from the old sales_team_members-only flow, kept working for
@@ -571,37 +567,100 @@ export const deleteTeamMember = async (req, res, next) => {
 // removed) — assigned_to_name is resolved and merged in JS instead.
 
 // GET /api/sales/leads
-export const getLeads = async (req, res, next) => {
+// Adds assigned_to_name and notes to the given leads (only the leads passed in, i.e. one page).
+const enrichLeads = async (rq, leads) => {
+  const db = tenantDb(rq);
+  const { data: team, error: teamError } = await db.from("employee_accounts").select("id, name");
+  if (teamError) throw teamError;
+  const nameById = new Map((team ?? []).map((t) => [t.id, t.name]));
+  const leadIds = leads.map((l) => l.id);
+  const notesByLead = new Map();
+  if (leadIds.length > 0) {
+    const { data: notes, error: notesError } = await db
+      .from("sales_notes").select("*").in("lead_id", leadIds).order("created_at", { ascending: true });
+    if (notesError) throw notesError;
+    for (const n of notes) {
+      const list = notesByLead.get(n.lead_id) ?? [];
+      list.push(n);
+      notesByLead.set(n.lead_id, list);
+    }
+  }
+  return leads.map((l) => ({
+    ...l,
+    assigned_to_name: nameById.get(l.assigned_to_id) ?? null,
+    notes: notesByLead.get(l.id) ?? [],
+  }));
+};
+
+// Query parameters (all optional, combinable, usable with cursor pagination):
+//   status (normalised: new|contacted|site_visit|negotiation|booked|lost), temperature, source, project,
+//   assigned_to_id, assigned_to_ids (comma list), dateFrom/dateTo (created_at),
+//   openFollowUps=true (follow-up set, not booked/lost), nextFollowUpFrom (>=), nextFollowUpBefore (<),
+//   search (name, phone, email, project; add search_fields=basic for name, phone, project only).
+export const getLeads = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "sales_leads", select: "*",
+    filters: {
+      status: { type: "leadStatus" }, temperature: {}, source: {}, project: {}, assigned_to_id: { type: "uuid" },
+      assigned_to_ids: { col: "assigned_to_id", type: "uuidList" },
+      dateFrom: { col: "created_at", type: "dateFrom" }, dateTo: { col: "created_at", type: "dateTo" },
+      openFollowUps: { col: "next_follow_up", type: "openFollowUps" },
+      nextFollowUpFrom: { col: "next_follow_up", type: "dateFrom" },
+      nextFollowUpBefore: { col: "next_follow_up", type: "dateBefore" },
+    },
+    search: String(req.query.search_fields || "") === "basic" ? ["name", "phone", "project"] : ["name", "phone", "email", "project"],
+    sortable: { created_at: "created_at", name: "name", budget: "budget", next_follow_up: "next_follow_up", status: "status", temperature: "temperature" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    // enrichment is computed only for the leads on the returned page
+    transform: (leads, rq) => enrichLeads(rq, leads),
+  });
+
+// GET /api/sales/leads/:id — one lead with its notes (same shape as a list row)
+export const getLeadById = async (req, res, next) => {
   try {
     const db = tenantDb(req);
-
-    const { data: leads, error } = await db.from("sales_leads").select("*").order("created_at", { ascending: false });
-    if (error) throw error;
-
-    const { data: team, error: teamError } = await db.from("employee_accounts").select("id, name");
-    if (teamError) throw teamError;
-    const nameById = new Map((team ?? []).map((t) => [t.id, t.name]));
-
-    const leadIds = leads.map((l) => l.id);
-    const notesByLead = new Map();
-    if (leadIds.length > 0) {
-      const { data: notes, error: notesError } = await db
-        .from("sales_notes").select("*").in("lead_id", leadIds).order("created_at", { ascending: true });
-      if (notesError) throw notesError;
-      for (const n of notes) {
-        const list = notesByLead.get(n.lead_id) ?? [];
-        list.push(n);
-        notesByLead.set(n.lead_id, list);
-      }
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
+      return res.status(404).json({ success: false, message: "Lead not found" });
     }
+    const { data, error } = await db.from("sales_leads").select("*").eq("id", req.params.id).maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ success: false, message: "Lead not found" });
+    const [lead] = await enrichLeads(req, [data]);
+    res.status(200).json({ success: true, data: lead });
+  } catch (err) {
+    next(err);
+  }
+};
 
-    const data = leads.map((l) => ({
-      ...l,
-      assigned_to_name: nameById.get(l.assigned_to_id) ?? null,
-      notes: notesByLead.get(l.id) ?? [],
-    }));
-
-    res.status(200).json({ success: true, count: data.length, data });
+// GET /api/sales/leads/summary — the figures the Sales screens used to compute from the full lead list.
+// Exact (never estimated), one SQL statement, scoped to the caller's tenant schema.
+//   { total, hot, by_status: { new, contacted, site_visit, negotiation, booked, lost },
+//     by_agent: [{ agent_id, leads, site_visits }] }
+// Status is normalised exactly like the app does (converted/closed -> booked, unknown/NULL -> new);
+// site_visits = site_visit notes on the leads assigned to that agent.
+export const getLeadsSummary = async (req, res, next) => {
+  try {
+    const schema = String(req.tenantSchema || "");
+    if (!/^[a-z_][a-z0-9_]*$/.test(schema)) throw new Error("Invalid tenant context");
+    const S = `"${schema}"`;
+    const norm = `(CASE WHEN lower(btrim(status)) IN ('new','contacted','site_visit','negotiation','booked','lost') THEN lower(btrim(status))
+                        WHEN lower(btrim(status)) IN ('converted','closed') THEN 'booked' ELSE 'new' END)`;
+    const [totals, statuses, agents] = await Promise.all([
+      pool.query(`SELECT count(*)::int AS total, (count(*) FILTER (WHERE temperature = 'hot'))::int AS hot FROM ${S}.sales_leads`),
+      pool.query(`SELECT ${norm} AS s, count(*)::int AS n FROM ${S}.sales_leads GROUP BY 1`),
+      pool.query(
+        `SELECT l.assigned_to_id AS agent_id, count(DISTINCT l.id)::int AS leads,
+                (SELECT count(*)::int FROM ${S}.sales_notes n JOIN ${S}.sales_leads l2 ON l2.id = n.lead_id
+                  WHERE n.type = 'site_visit' AND l2.assigned_to_id = l.assigned_to_id) AS site_visits
+           FROM ${S}.sales_leads l WHERE l.assigned_to_id IS NOT NULL GROUP BY l.assigned_to_id`
+      ),
+    ]);
+    const byStatus = { new: 0, contacted: 0, site_visit: 0, negotiation: 0, booked: 0, lost: 0 };
+    for (const r of statuses.rows) byStatus[r.s] = r.n;
+    res.status(200).json({
+      success: true,
+      data: { total: totals.rows[0].total, hot: totals.rows[0].hot, by_status: byStatus, by_agent: agents.rows },
+    });
   } catch (err) {
     next(err);
   }
@@ -862,14 +921,14 @@ export const convertLeadToBooking = async (req, res, next) => {
 // ── Bookings ─────────────────────────────────────────────────────────────
 
 // GET /api/sales/bookings
-export const getBookings = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db.from("sales_bookings").select("*").order("booked_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getBookings = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "sales_bookings", select: "*",
+    filters: {
+      agent_id: { type: "uuid" }, lead_id: { type: "uuid" }, project: {},
+      dateFrom: { col: "booked_at", type: "dateFrom" }, dateTo: { col: "booked_at", type: "dateTo" },
+    },
+    search: ["lead_name", "phone", "project", "agent_name", "unit_no"],
+    sortable: { booked_at: "booked_at", amount: "amount", lead_name: "lead_name", created_at: "created_at" },
+    defaultSort: { col: "booked_at", dir: "desc" },
+  });

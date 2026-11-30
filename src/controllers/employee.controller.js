@@ -245,6 +245,7 @@ const _modulesBeyondCaller = async (req, caller, requested) => {
 // };
 import bcrypt from "bcryptjs";
 import { tenantDb, publicDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 import { isReservedRole, isStaffEmailTaken } from "../utils/staffIdentity.js";
 import { disconnectUser } from "../realtime/hub.js";
 import { pool } from "../config/supabase.js";
@@ -389,21 +390,14 @@ export const getEmployeeById = async (req, res, next) => {
 };
 
 // GET /api/employees
-export const getAllEmployees = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("employee_accounts")
-      .select(EMPLOYEE_FIELDS)
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllEmployees = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "employee_accounts", select: EMPLOYEE_FIELDS,
+    filters: { is_active: { type: "bool" }, role: { col: "role_title" }, reports_to_id: { type: "uuid" }, branch: {} },
+    search: ["name", "email", "contact_email", "phone_number", "role_title", "branch"],
+    sortable: { created_at: "created_at", name: "name", role_title: "role_title", branch: "branch" },
+    defaultSort: { col: "created_at", dir: "desc" },
+  });
 
 // POST /api/employees
 export const createEmployee = async (req, res, next) => {

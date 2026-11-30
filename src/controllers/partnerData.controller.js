@@ -521,7 +521,14 @@
 //   return "I'm connecting you with a Senior Success Manager. Estimated wait time: 45 seconds. In the meantime, you can browse our Help Center.";
 // }
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 import { pool } from "../config/supabase.js";
+
+const dashSchema = (req) => {
+  const s = String(req.tenantSchema || "");
+  if (!/^[a-z_][a-z0-9_]*$/.test(s)) throw new Error("Invalid tenant context");
+  return s;
+};
 
 // A cancelled request must not leave a "New … Request" notification behind
 // for the admin to act on. dataKey is a fixed literal ("visit_id"/"transfer_id").
@@ -606,22 +613,16 @@ export const getMyCows = async (req, res, next) => {
 // ============================================================
 
 // GET /api/partner/plots
-export const getMyPlots = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("plots")
-      .select("*")
-      .eq("assigned_user_id", req.user.id)
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {      
-    next(err);
-  }
-};
+export const getMyPlots = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "plots", select: "*",
+    // a partner only ever sees plots assigned to them (id comes from the verified token)
+    scope: (q, rq) => q.eq("assigned_user_id", rq.user.id),
+    filters: { status: {}, payment_status: {}, layout_id: { type: "uuid" }, block_id: { type: "uuid" } },
+    search: ["plot_number", "survey_number", "layout_name", "block_name", "owner_name"],
+    sortable: { created_at: "created_at", plot_number: "plot_number", total_price: "total_price", status: "status" },
+    defaultSort: { col: "created_at", dir: "desc" },
+  });
 
 // GET /api/partner/plots/:id
 export const getMyPlotById = async (req, res, next) => {
@@ -648,94 +649,76 @@ export const getMyPlotById = async (req, res, next) => {
 // ============================================================
 
 // GET /api/partner/transactions
-export const getMyTransactions = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("payments")
-      .select("*")
-      .eq("user_id", req.user.id)
-      .order("date", { ascending: false });
-
-    if (error) throw error;
-
-    const transactions = (data || []).map((p) => {
-      const abs = Math.abs(Number(p.amount));
-      const formatted = abs.toLocaleString("en-IN", { maximumFractionDigits: 0 });
-      return {
-        id: p.id,
-        date: new Date(p.date).toLocaleDateString("en-IN", { month: "short", day: "numeric", year: "numeric" }),
-        amount: (p.amount >= 0 ? "+" : "-") + "₹" + formatted,
-        status: "Completed",
-        type_label: p.description || "Payment",
-        type: p.amount >= 0 ? "returnLabel" : "investment",
-        is_credit: p.amount >= 0,
-      };
-    });
-
-    res.status(200).json({ success: true, count: transactions.length, data: transactions });
-  } catch (err) {
-    next(err);
-  }
+const MY_TX_SPEC = {
+  db: tenantDb, table: "payments", select: "*",
+  scope: (q, rq) => q.eq("user_id", rq.user.id),
+  filters: { dateFrom: { col: "date", type: "dateFrom" }, dateTo: { col: "date", type: "dateTo" } },
+  search: ["description"],
+  sortable: { date: "date", amount: "amount" },
+  defaultSort: { col: "date", dir: "desc" },
+  keyset: { col: "date", colType: "timestamptz", dir: "desc" },
+  schema: (rq) => rq.tenantSchema,
+  keysetScope: (rq) => [{ col: "user_id", val: rq.user.id }],
+  columns: "id, amount, date, description",
+  transform: (rows) => rows.map((p) => {
+    const abs = Math.abs(Number(p.amount));
+    const formatted = abs.toLocaleString("en-IN", { maximumFractionDigits: 0 });
+    return {
+      id: p.id,
+      date: new Date(p.date).toLocaleDateString("en-IN", { month: "short", day: "numeric", year: "numeric" }),
+      amount: (p.amount >= 0 ? "+" : "-") + "₹" + formatted,
+      status: "Completed",
+      type_label: p.description || "Payment",
+      type: p.amount >= 0 ? "returnLabel" : "investment",
+      is_credit: p.amount >= 0,
+    };
+  }),
 };
+export const getMyTransactions = (req, res, next) =>
+  wantsCursor(req.query) ? runKeysetList(req, res, next, MY_TX_SPEC) : runList(req, res, next, MY_TX_SPEC);
 
 // ============================================================
 // PARTNER DOCUMENTS
 // ============================================================
 
 // GET /api/partner/documents
-export const getMyDocuments = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("documents")
-      .select("*")
-      .eq("related_user_id", req.user.id)
-      .order("upload_date", { ascending: false });
-
-    if (error) throw error;
-    
-    console.log(`📄 Found ${data.length} documents`);
-    
-    // ADD THESE 3 LINES — prevent browser caching
-    res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-    res.set("Pragma", "no-cache");
-    res.set("Expires", "0");
-    
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getMyDocuments = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "documents", select: "*",
+    scope: (q, rq) => q.eq("related_user_id", rq.user.id),
+    filters: { type: {}, dateFrom: { col: "upload_date", type: "dateFrom" }, dateTo: { col: "upload_date", type: "dateTo" } },
+    search: ["title", "file_name", "type"],
+    sortable: { upload_date: "upload_date", title: "title", type: "type" },
+    defaultSort: { col: "upload_date", dir: "desc" },
+    // keep the existing no-cache headers for this endpoint
+    prepare: async (rq, rs) => {
+      rs.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      rs.set("Pragma", "no-cache");
+      rs.set("Expires", "0");
+      return {};
+    },
+  });
 
 // ============================================================
 // PARTNER NOTIFICATIONS
 // ============================================================
 
-export const getMyNotifications = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("notifications")
-      .select("*")
-      .eq("partner_id", req.user.id)
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-
-    const enriched = (data || []).map((n) => ({
-      ...n,
-      time: _timeAgo(n.created_at),
-    }));
-
-    res.status(200).json({ success: true, count: enriched.length, data: enriched });
-  } catch (err) {
-    next(err);
-  }
+const MY_NOTIF_SPEC = {
+  db: tenantDb, table: "notifications", select: "*",
+  scope: (q, rq) => q.eq("partner_id", rq.user.id),
+  filters: { is_read: { type: "bool" }, type: {}, dateFrom: { col: "created_at", type: "dateFrom" }, dateTo: { col: "created_at", type: "dateTo" } },
+  search: ["title", "message"],
+  sortable: { created_at: "created_at" },
+  defaultSort: { col: "created_at", dir: "desc" },
+  pageSize: { default: 30, max: 100 },
+  keyset: { col: "created_at", colType: "timestamptz", dir: "desc" },
+  schema: (rq) => rq.tenantSchema,
+  keysetScope: (rq) => [{ col: "partner_id", val: rq.user.id }],
+  columns: "id, partner_id, title, message, type, is_read, created_at",
+  transform: (rows) => rows.map((n) => ({ ...n, time: _timeAgo(n.created_at) })),
 };
+export const getMyNotifications = (req, res, next) =>
+  wantsCursor(req.query) ? runKeysetList(req, res, next, MY_NOTIF_SPEC) : runList(req, res, next, MY_NOTIF_SPEC);
 
 export const markNotificationRead = async (req, res, next) => {
   try {
@@ -824,22 +807,15 @@ export const scheduleVisit = async (req, res, next) => {
   }
 };
 
-export const getMyVisits = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("visit_schedules")
-      .select("*")
-      .eq("partner_id", req.user.id)
-      .order("visit_date", { ascending: false });
-
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getMyVisits = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "visit_schedules", select: "*",
+    scope: (q, rq) => q.eq("partner_id", rq.user.id),
+    filters: { status: {}, visit_type: {}, dateFrom: { col: "visit_date", type: "dateFrom" }, dateTo: { col: "visit_date", type: "dateTo" } },
+    search: ["notes", "visit_type", "status"],
+    sortable: { visit_date: "visit_date", created_at: "created_at", status: "status" },
+    defaultSort: { col: "visit_date", dir: "desc" },
+  });
 
 // ============================================================
 // SUPPORT CHAT
@@ -910,21 +886,15 @@ export const sendSupportMessage = async (req, res, next) => {
 // OWNERSHIP TRANSFER
 // ============================================================
 
-export const getMyTransfers = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("ownership_transfers")
-      .select("*")
-      .eq("from_partner_id", req.user.id)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getMyTransfers = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "ownership_transfers", select: "*",
+    scope: (q, rq) => q.eq("from_partner_id", rq.user.id),
+    filters: { status: {}, asset_type: {} },
+    search: ["reason", "asset_id", "status"],
+    sortable: { created_at: "created_at", status: "status" },
+    defaultSort: { col: "created_at", dir: "desc" },
+  });
 
 export const requestOwnershipTransfer = async (req, res, next) => {
   try {
@@ -1039,24 +1009,25 @@ export const cancelTransfer = async (req, res, next) => {
 
 export const getMyDashboard = async (req, res, next) => {
   try {
-    const db = tenantDb(req);
-
+    const schema = dashSchema(req);
     const partnerId = req.user.id;
 
-    const [plotsRes, paymentsRes, notifRes, cowCountRes, localCowCountRes] = await Promise.all([
-      db.from("plots").select("status, total_price, paid_amount").eq("assigned_user_id", partnerId),
-      db.from("payments").select("amount").eq("user_id", partnerId),
-      db.from("notifications").select("id", { count: "exact", head: true }).eq("partner_id", partnerId).eq("is_read", false),
-      db.from("cow_assignments").select("id", { count: "exact", head: true }).eq("customer_id", partnerId),
-      db.from("cows").select("id", { count: "exact", head: true }).eq("assigned_user_id", partnerId).neq("breed", "Camera"),
-    ]);
-
-    const plots = plotsRes.data || [];
-    const totalPortfolio = plots.reduce((s, p) => s + Number(p.total_price || 0), 0);
-    const totalPaid = plots.reduce((s, p) => s + Number(p.paid_amount || 0), 0);
-    const totalRevenue = (paymentsRes.data || [])
-      .filter((p) => Number(p.amount) > 0)
-      .reduce((s, p) => s + Number(p.amount), 0);
+    // One round trip: every figure is aggregated by PostgreSQL inside this partner's tenant schema.
+    const { rows } = await pool.query(
+      `SELECT
+         (SELECT COALESCE(SUM(total_price), 0) FROM "${schema}".plots WHERE assigned_user_id = $1::text)::float8 AS portfolio_value,
+         (SELECT COALESCE(SUM(paid_amount), 0) FROM "${schema}".plots WHERE assigned_user_id = $1::text)::float8 AS total_paid,
+         (SELECT count(*) FROM "${schema}".plots WHERE assigned_user_id = $1::text)::int AS active_plots,
+         (SELECT COALESCE(SUM(amount) FILTER (WHERE amount > 0), 0) FROM "${schema}".payments WHERE user_id = $1::uuid)::float8 AS total_revenue,
+         (SELECT count(*) FROM "${schema}".notifications WHERE partner_id = $1::uuid AND is_read = false)::int AS unread,
+         (SELECT count(*) FROM "${schema}".cow_assignments WHERE customer_id = $1::uuid)::int AS assigned_cows,
+         (SELECT count(*) FROM "${schema}".cows WHERE assigned_user_id = $1::uuid AND breed <> 'Camera')::int AS local_cows`,
+      [partnerId]
+    );
+    const r = rows[0];
+    const totalPortfolio = Number(r.portfolio_value);
+    const totalPaid = Number(r.total_paid);
+    const totalRevenue = Number(r.total_revenue);
     const growthPercent = totalPaid > 0 ? Math.round((totalRevenue / totalPaid) * 100) : 0;
 
     res.status(200).json({
@@ -1064,10 +1035,10 @@ export const getMyDashboard = async (req, res, next) => {
       data: {
         portfolio_value: totalPortfolio,
         total_invested: totalPaid,
-        active_plots: plots.length,
+        active_plots: r.active_plots,
         total_returns: totalRevenue,
-        unread_notifications: notifRes.count || 0,
-        cattle_owned: (cowCountRes.count || 0) + (localCowCountRes.count || 0),
+        unread_notifications: r.unread,
+        cattle_owned: r.assigned_cows + r.local_cows,
         portfolio_growth_percent: growthPercent,
       },
     });

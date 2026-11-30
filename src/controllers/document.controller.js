@@ -1,22 +1,20 @@
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 import { partnerInTenant, plotInTenant, unknownPartner } from "../utils/tenantRefs.js";
 import { saveFile, deleteLocalFile } from "../utils/localStorage.js";
 
 // GET /api/documents?related_user_id=xxx
-export const getAllDocuments = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    let query = db.from("documents").select("*").order("upload_date", { ascending: false });
-    if (req.query.related_user_id) query = query.eq("related_user_id", req.query.related_user_id);
-
-    const { data, error } = await query;
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllDocuments = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "documents", select: "*",
+    filters: {
+      related_user_id: { type: "uuid" }, type: {},
+      dateFrom: { col: "upload_date", type: "dateFrom" }, dateTo: { col: "upload_date", type: "dateTo" },
+    },
+    search: ["title", "file_name", "type"],
+    sortable: { upload_date: "upload_date", title: "title", type: "type", created_at: "created_at" },
+    defaultSort: { col: "upload_date", dir: "desc" },
+  });
 
 // GET /api/documents/:id
 export const getDocumentById = async (req, res, next) => {

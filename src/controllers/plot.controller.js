@@ -181,31 +181,27 @@
 //   }
 // };
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 import { partnerInTenant, plotInTenant, unknownPartner } from "../utils/tenantRefs.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // GET /api/plots?layout_id=&block_id=&status=&assigned_user_id=
-export const getAllPlots = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    let query = db.from("plots").select("*").order("created_at", { ascending: false });
-
-    const { layout_id, block_id, status, assigned_user_id, payment_status } = req.query;
-    if (layout_id) query = query.eq("layout_id", layout_id);
-    if (block_id) query = query.eq("block_id", block_id);
-    if (status) query = query.eq("status", status);
-    if (assigned_user_id) query = query.eq("assigned_user_id", assigned_user_id);
-    if (payment_status) query = query.eq("payment_status", payment_status);
-
-    const { data, error } = await query;
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllPlots = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "plots", select: "*",
+    filters: {
+      layout_id: { type: "uuid" }, block_id: { type: "uuid" }, status: {}, assigned_user_id: {},
+      payment_status: {}, registration_status: {}, facing: {},
+      dateFrom: { col: "created_at", type: "dateFrom" }, dateTo: { col: "created_at", type: "dateTo" },
+    },
+    search: ["plot_number", "survey_number", "owner_name", "layout_name", "block_name"],
+    sortable: {
+      created_at: "created_at", plot_number: "plot_number", total_price: "total_price", price_per_sqft: "price_per_sqft",
+      area: "area", status: "status", paid_amount: "paid_amount", balance_amount: "balance_amount",
+    },
+    defaultSort: { col: "created_at", dir: "desc" },
+  });
 
 // GET /api/plots/:id
 export const getPlotById = async (req, res, next) => {

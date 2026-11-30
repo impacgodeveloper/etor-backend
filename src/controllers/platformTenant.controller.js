@@ -4,6 +4,7 @@
 // a notification row — nothing here ever touches a tenant's own schema,
 // so no tenant's business data is ever at risk from these endpoints.
 import { publicDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 import { createTenantAdmin, TenantProvisioningError } from "../utils/tenantProvisioning.js";
 import { sendSignupNotification } from "../utils/notifyEmail.js";
 import {
@@ -28,26 +29,22 @@ const withTrialStatus = async (row) => {
 };
 
 // GET /api/platform/tenants
-export const listTenants = async (req, res, next) => {
-  try {
-    const settings = await getNotificationSettings();
-    const { data, error } = await publicDb()
-      .from("admin_users")
-      .select(PUBLIC_FIELDS)
-      .eq("is_employee", false)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-
-    const tenants = (data || []).map((t) => {
-      const { status, daysLeft } = computeTrialStatus(t, settings);
-      return { ...t, trial_status: status, days_left: daysLeft };
-    });
-
-    res.status(200).json({ success: true, count: tenants.length, data: tenants });
-  } catch (err) {
-    next(err);
-  }
-};
+export const listTenants = (req, res, next) =>
+  runList(req, res, next, {
+    db: () => publicDb(), table: "admin_users", select: PUBLIC_FIELDS,
+    scope: (q) => q.eq("is_employee", false),
+    filters: { is_active: { type: "bool" }, is_subscribed: { type: "bool" }, subscription_plan: {} },
+    search: ["name", "email", "organization_name", "tenant_schema"],
+    sortable: { created_at: "created_at", name: "name", organization_name: "organization_name", trial_ends_at: "trial_ends_at" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    transform: async (rows) => {
+      const settings = await getNotificationSettings();
+      return rows.map((t) => {
+        const { status, daysLeft } = computeTrialStatus(t, settings);
+        return { ...t, trial_status: status, days_left: daysLeft };
+      });
+    },
+  });
 
 // GET /api/platform/tenants/:id
 export const getTenant = async (req, res, next) => {
@@ -167,50 +164,66 @@ export const setTenantActiveStatus = async (req, res, next) => {
 };
 
 // GET /api/platform/tenants/:id/audit-log
-export const getTenantAuditLog = async (req, res, next) => {
-  try {
-    const { data, error } = await publicDb()
-      .from("trial_audit_log")
-      .select("*")
-      .eq("admin_user_id", req.params.id)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
+const TENANT_AUDIT_SPEC = {
+  db: () => publicDb(), table: "trial_audit_log", select: "*",
+  prepare: async (rq, rs) => {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(rq.params.id))) {
+      rs.status(400).json({ success: false, message: "Invalid tenant id" });
+      return false;
+    }
+    return {};
+  },
+  scope: (q, rq) => q.eq("admin_user_id", rq.params.id),
+  sortable: { created_at: "created_at" },
+  defaultSort: { col: "created_at", dir: "desc" },
+  pageSize: { default: 50, max: 200 },
+  keyset: { col: "created_at", colType: "timestamptz", dir: "desc" },
+  schema: () => "public",
+  keysetScope: (rq) => [{ col: "admin_user_id", val: rq.params.id }],
+  columns: "id, admin_user_id, action, performed_by, performed_by_name, previous_state, new_state, note, created_at",
+  filters: { action: {} },
+  search: ["action", "note", "performed_by_name"],
 };
+export const getTenantAuditLog = (req, res, next) =>
+  wantsCursor(req.query) ? runKeysetList(req, res, next, TENANT_AUDIT_SPEC) : runList(req, res, next, TENANT_AUDIT_SPEC);
 
 // GET /api/platform/tenants/:id/notifications
-export const getTenantNotifications = async (req, res, next) => {
-  try {
-    const { data, error } = await publicDb()
-      .from("trial_notifications")
-      .select("*")
-      .eq("admin_user_id", req.params.id)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
+const TENANT_NOTIF_SPEC = {
+  db: () => publicDb(), table: "trial_notifications", select: "*",
+  prepare: async (rq, rs) => {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(rq.params.id))) {
+      rs.status(400).json({ success: false, message: "Invalid tenant id" });
+      return false;
+    }
+    return {};
+  },
+  scope: (q, rq) => q.eq("admin_user_id", rq.params.id),
+  sortable: { created_at: "created_at" },
+  defaultSort: { col: "created_at", dir: "desc" },
+  pageSize: { default: 50, max: 200 },
+  keyset: { col: "created_at", colType: "timestamptz", dir: "desc" },
+  schema: () => "public",
+  keysetScope: (rq) => [{ col: "admin_user_id", val: rq.params.id }],
+  columns: "id, admin_user_id, notif_type, notif_date, channel, days_left, message, created_at",
+  filters: { notif_type: {}, channel: {} },
+  search: ["message", "notif_type"],
 };
+export const getTenantNotifications = (req, res, next) =>
+  wantsCursor(req.query) ? runKeysetList(req, res, next, TENANT_NOTIF_SPEC) : runList(req, res, next, TENANT_NOTIF_SPEC);
 
 // GET /api/platform/notifications — most recent notifications across ALL
 // tenants, with tenant identity joined in, for the Super Admin's global feed.
-export const getAllNotifications = async (req, res, next) => {
-  try {
-    const { data, error } = await publicDb()
-      .from("trial_notifications")
-      .select("*, admin_users:admin_user_id(email, name, organization_name, tenant_schema)")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllNotifications = (req, res, next) =>
+  runList(req, res, next, {
+    db: () => publicDb(), table: "trial_notifications",
+    select: "*, admin_users:admin_user_id(email, name, organization_name, tenant_schema)",
+    legacyMax: 100, // the global feed always returned the latest 100
+    filters: { notif_type: {}, channel: {}, admin_user_id: { type: "uuid" } },
+    search: ["message", "notif_type"],
+    sortable: { created_at: "created_at" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    pageSize: { default: 50, max: 200 },
+  });
 
 // GET /api/platform/admin-users — the Users tab's data source. Each
 // admin_users row IS one tenant's org admin (one owner account per
@@ -222,16 +235,16 @@ export const getAllNotifications = async (req, res, next) => {
 // from the Super Admin's point of view. No "last login" tracking exists
 // anywhere in the schema, so created_at is used as the closest available
 // proxy for "last active".
-export const listAdminUsersView = async (req, res, next) => {
-  try {
-    const { data, error } = await publicDb()
-      .from("admin_users")
-      .select("id, name, email, organization_name, tenant_schema, is_active, created_at")
-      .eq("is_employee", false)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-
-    const users = (data || []).map((u) => ({
+export const listAdminUsersView = (req, res, next) =>
+  runList(req, res, next, {
+    db: () => publicDb(), table: "admin_users",
+    select: "id, name, email, organization_name, tenant_schema, is_active, created_at",
+    scope: (q) => q.eq("is_employee", false),
+    filters: { is_active: { type: "bool" } },
+    search: ["name", "email", "organization_name", "tenant_schema"],
+    sortable: { created_at: "created_at", name: "name", organization_name: "organization_name" },
+    defaultSort: { col: "created_at", dir: "desc" },
+    transform: (rows) => rows.map((u) => ({
       id: u.id,
       name: u.name,
       email: u.email,
@@ -239,13 +252,8 @@ export const listAdminUsersView = async (req, res, next) => {
       organization: u.organization_name || u.tenant_schema,
       is_active: u.is_active,
       last_active: u.created_at,
-    }));
-
-    res.status(200).json({ success: true, count: users.length, data: users });
-  } catch (err) {
-    next(err);
-  }
-};
+    })),
+  });
 
 // GET /api/platform/dashboard — replaces the Flutter app's mocked
 // fetchDashboardSummary with real, live-computed counts.

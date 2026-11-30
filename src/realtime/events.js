@@ -31,7 +31,7 @@ const TENANT_RULES = [
 
 const ACTIONS = { POST: "create", PUT: "update", PATCH: "update", DELETE: "delete" };
 
-const matchEntity = (path) => TENANT_RULES.find(([re]) => re.test(path))?.[1];
+export const matchEntity = (path) => TENANT_RULES.find(([re]) => re.test(path))?.[1];
 
 const tenantSchemaById = async (id) => {
   const { rows } = await pool.query(

@@ -95,25 +95,18 @@
 //   }
 // };
 import { tenantDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // GET /api/layouts
-export const getAllLayouts = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-
-    const { data, error } = await db
-      .from("layouts")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllLayouts = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "layouts", select: "*",
+    search: ["name", "address", "village_name"],
+    sortable: { created_at: "created_at", name: "name", village_name: "village_name" },
+    defaultSort: { col: "created_at", dir: "desc" },
+  });
 
 // GET /api/layouts/:id
 export const getLayoutById = async (req, res, next) => {

@@ -1,5 +1,6 @@
 import bcrypt from "bcryptjs";
 import { tenantDb, publicDb } from "../utils/tenantDb.js";
+import { runList, runKeysetList, wantsCursor } from "../utils/pagination.js";
 
 const withoutSecrets = (row) => {
   if (!row) return row;
@@ -8,20 +9,14 @@ const withoutSecrets = (row) => {
 };
 
 // GET /api/partners
-export const getAllPartners = async (req, res, next) => {
-  try {
-    const db = tenantDb(req);
-    const { data, error } = await db
-      .from("partners")
-      .select("id, name, email, phone, address, joined_date, portfolio_value, profile_image_url, created_at")
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    res.status(200).json({ success: true, count: data.length, data });
-  } catch (err) {
-    next(err);
-  }
-};
+export const getAllPartners = (req, res, next) =>
+  runList(req, res, next, {
+    db: tenantDb, table: "partners",
+    select: "id, name, email, phone, address, joined_date, portfolio_value, profile_image_url, created_at",
+    search: ["name", "email", "phone", "partner_code"],
+    sortable: { created_at: "created_at", name: "name", joined_date: "joined_date", portfolio_value: "portfolio_value" },
+    defaultSort: { col: "created_at", dir: "desc" },
+  });
 
 // GET /api/partners/:id
 export const getPartnerById = async (req, res, next) => {

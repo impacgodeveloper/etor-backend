@@ -381,6 +381,8 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
+import { requestMetrics, metricsSnapshot } from "./src/monitoring/metrics.js";
+import { createGracefulShutdown, installSignalHandlers, closeHttpServer } from "./src/utils/gracefulShutdown.js";
 import dotenv from "dotenv";
 import multer from "multer";
 import { fileURLToPath } from "url";
@@ -393,8 +395,11 @@ import { authenticatePlatform } from "./src/middleware/platformAuth.js";
 import { errorHandler, notFound } from "./src/middleware/errorHandler.js";
 import { pool } from "./src/config/supabase.js";
 import { startTrialExpiryCron } from "./src/utils/trialExpiryCron.js";
-import { attachRealtime, connectedCount } from "./src/realtime/hub.js";
+import { attachRealtime, closeRealtime, connectedCount } from "./src/realtime/hub.js";
 import { realtimeEvents, startTrialDeadlineWatcher } from "./src/realtime/events.js";
+import { initCache, shutdownCache, getCacheStats, cacheHealth } from "./src/cache/cache.js";
+import { cacheRoute, cacheInvalidation } from "./src/cache/routeCache.js";
+import { paginationValidator } from "./src/middleware/paginationValidator.js";
 
 // ── Platform (Super Admin) Controllers ────────────────────────
 import { platformLogin, getPlatformMe } from "./src/controllers/platformAuth.controller.js";
@@ -432,6 +437,9 @@ import {
   getAllPayments, createPayment, deletePayment,
 } from "./src/controllers/payment.controller.js";
 import {
+  createExport, listExports, getExport, downloadExport, cancelExport,
+} from "./src/controllers/exportController.js";
+import {
   getCowsForFarm, getAllCows, assignCowsToCustomer, unassignCow,
   getAssignmentsForCustomer, getAllAssignments,
   createCow, updateCowLiveFeed, getCowsForUser,
@@ -451,7 +459,7 @@ import {
 } from "./src/controllers/employee.controller.js";
 import {
   getTeam, addTeamMember, updateTeamMember, deleteTeamMember,
-  getLeads, createLead, updateLead, deleteLead, addLeadNote, deleteLeadNote, uploadLeadDocument, convertLeadToBooking, getBookings,
+  getLeads, getLeadById, getLeadsSummary, createLead, updateLead, deleteLead, addLeadNote, deleteLeadNote, uploadLeadDocument, convertLeadToBooking, getBookings,
 } from "./src/controllers/sales.controller.js";
 import {
   getMyExpenses, getTeamExpenses, getAllExpenses,
@@ -524,7 +532,16 @@ app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 // File URLs carry ?token=<JWT>; keep it out of the request log.
 morgan.token("url", (req) => redactTokenInUrl(req.originalUrl || req.url));
 app.use(morgan("dev"));
+// Latency / error / pool metrics per route pattern (in-process, no URLs or parameters recorded).
+app.use(requestMetrics());
+// Redis cache (no-op unless REDIS_ENABLED=true). Invalidation runs before the
+// response is flushed; if Redis is unavailable the API simply uses the database.
+initCache();
+app.use(cacheInvalidation);
 app.use(realtimeEvents);
+// Standard list parameters (limit, cursor, sort_by, sort_order, start_date, end_date): malformed values get a
+// 400 before any controller runs. Modules still whitelist their own filters and sort columns.
+app.use("/api", paginationValidator);
 
 // ── Tenant resolution ────────────────────────────────────────
 // EVERY controller converted so far calls tenantDb(req), which reads
@@ -567,7 +584,7 @@ app.get("/api/test", (req, res) =>
 app.get("/api/health", async (req, res) => {
   try {
     await pool.query("SELECT 1");
-    res.status(200).json({ success: true, db: "ok", realtimeClients: connectedCount() });
+    res.status(200).json({ success: true, db: "ok", realtimeClients: connectedCount(), cache: cacheHealth() });
   } catch (err) {
     res.status(503).json({ success: false, db: "unreachable", message: err.message });
   }
@@ -583,7 +600,7 @@ app.get("/api/auth/me", authStaff, getMe);
 // ============================================================
 // ADMIN LAYOUT ROUTES
 // ============================================================
-app.get("/api/layouts", authStaff, getAllLayouts);
+app.get("/api/layouts", authStaff, cacheRoute({ name: "layouts", deps: ["layouts"], ttl: 300 }), getAllLayouts);
 app.get("/api/layouts/:id", authStaff, getLayoutById);
 app.post("/api/layouts", authStaff, upsertLayout);
 app.put("/api/layouts/:id", authStaff, updateLayout);
@@ -592,7 +609,7 @@ app.delete("/api/layouts/:id", authStaff, deleteLayout);
 // ============================================================
 // ADMIN BLOCK ROUTES
 // ============================================================
-app.get("/api/blocks", authStaff, getAllBlocks);
+app.get("/api/blocks", authStaff, cacheRoute({ name: "blocks", deps: ["blocks", "layouts"], ttl: 300 }), getAllBlocks);
 app.get("/api/blocks/:id", authStaff, getBlockById);
 app.post("/api/blocks", authStaff, upsertBlock);
 app.put("/api/blocks/:id", authStaff, updateBlock);
@@ -601,7 +618,7 @@ app.delete("/api/blocks/:id", authStaff, deleteBlock);
 // ============================================================
 // ADMIN PLOT ROUTES
 // ============================================================
-app.get("/api/plots", authStaff, getAllPlots);
+app.get("/api/plots", authStaff, cacheRoute({ name: "plots", deps: ["plots", "blocks", "layouts"], ttl: 120 }), getAllPlots);
 app.post("/api/plots/assign", authStaff, assignPlotsToUser);
 app.get("/api/plots/:id", authStaff, getPlotById);
 app.post("/api/plots", authStaff, upsertPlot);
@@ -613,7 +630,7 @@ app.delete("/api/plots/:id", authStaff, deletePlot);
 // ============================================================
 // ADMIN PARTNER ROUTES
 // ============================================================
-app.get("/api/partners", authStaff, getAllPartners);
+app.get("/api/partners", authStaff, cacheRoute({ name: "partners", deps: ["partners", "plots", "payments"], ttl: 120 }), getAllPartners);
 app.get("/api/partners/:id", authStaff, getPartnerById);
 app.post("/api/partners", authStaff, createPartner);
 app.put("/api/partners/:id", authStaff, updatePartner);
@@ -633,6 +650,14 @@ app.delete("/api/documents/:id", authStaff, deleteDocument);
 app.get("/api/payments", authStaff, getAllPayments);
 app.post("/api/payments", authStaff, createPayment);
 app.delete("/api/payments/:id", authStaff, deletePayment);
+
+// Background exports (queue + separate worker process; see src/exports and docs in the export report).
+// Disabled unless EXPORTS_ENABLED=true; identity and tenant come from the verified token only.
+app.post("/api/exports", authStaff, createExport);
+app.get("/api/exports", authStaff, listExports);
+app.get("/api/exports/:id", authStaff, getExport);
+app.get("/api/exports/:id/download", authStaff, downloadExport);
+app.post("/api/exports/:id/cancel", authStaff, cancelExport);
 
 // ============================================================
 // ADMIN EMPLOYEE ROUTES
@@ -655,6 +680,8 @@ app.delete("/api/sales/team/:id", authStaff, deleteTeamMember);
 // SALES LEAD & BOOKING ROUTES
 // ============================================================
 app.get("/api/sales/leads", authStaff, getLeads);
+app.get("/api/sales/leads/summary", authStaff, getLeadsSummary);
+app.get("/api/sales/leads/:id", authStaff, getLeadById);
 app.post("/api/sales/leads", authStaff, createLead);
 app.put("/api/sales/leads/:id", authStaff, updateLead);
 app.delete("/api/sales/leads/:id", authStaff, deleteLead);
@@ -699,7 +726,8 @@ app.get("/api/cows/farms", authStaff, async (req, res) => {
 });
 app.get("/api/cows", authStaff, getAllCows);
 app.post("/api/cows", authStaff, createCow);
-app.get("/api/cows/dfms/list", authStaff, getDfmsCows);
+// DFMS is an external HTTP API (same data for every tenant): cache briefly, and only successful responses.
+app.get("/api/cows/dfms/list", authStaff, cacheRoute({ name: "dfms_cows", scope: "global", ttl: 60, shouldStore: (status, body) => status === 200 && body?.available === true }), getDfmsCows);
 app.get("/api/cows/farm/:farmAdminId", authStaff, getCowsForFarm);
 app.get("/api/cows/assignments", authStaff, getAllAssignments);
 app.get("/api/cows/assignments/:customerId", authStaff, getAssignmentsForCustomer);
@@ -712,7 +740,7 @@ app.patch("/api/cows/:id/live-feed", authStaff, updateCowLiveFeed);
 // ============================================================
 // ADMIN DASHBOARD
 // ============================================================
-app.get("/api/dashboard/stats", authStaff, getDashboardStats);
+app.get("/api/dashboard/stats", authStaff, cacheRoute({ name: "dashboard_stats", deps: ["layouts", "blocks", "plots", "partners", "payments"], ttl: 60 }), getDashboardStats);
 
 // ============================================================
 // ADMIN NOTIFICATIONS + REQUESTS
@@ -740,7 +768,12 @@ app.post("/api/admin/requests/support/:partnerId/reply", authStaff, replyToSuppo
 app.post("/api/platform/auth/login", platformLogin);
 app.get("/api/platform/auth/me", authenticatePlatform, getPlatformMe);
 
-app.get("/api/platform/dashboard", authenticatePlatform, getPlatformDashboard);
+app.get("/api/platform/dashboard", authenticatePlatform, cacheRoute({ name: "platform_dashboard", scope: "platform", deps: ["tenants"], ttl: 30 }), getPlatformDashboard);
+app.get("/api/platform/cache/stats", authenticatePlatform, async (req, res, next) => {
+  try { res.status(200).json({ success: true, data: await getCacheStats() }); } catch (err) { next(err); }
+});
+
+app.get("/api/platform/metrics", authenticatePlatform, (req, res) => res.status(200).json({ success: true, data: metricsSnapshot({ pool }) }));
 
 app.get("/api/platform/tenants", authenticatePlatform, listTenants);
 app.post("/api/platform/tenants", authenticatePlatform, createTenant);
@@ -758,10 +791,10 @@ app.put("/api/platform/notification-settings", authenticatePlatform, updateNotif
 
 app.get("/api/platform/admin-users", authenticatePlatform, listAdminUsersView);
 
-app.get("/api/platform/roles", authenticatePlatform, listRoles);
+app.get("/api/platform/roles", authenticatePlatform, cacheRoute({ name: "platform_roles", scope: "platform", deps: ["platform_settings"], ttl: 300 }), listRoles);
 app.put("/api/platform/roles/:id/permissions", authenticatePlatform, updateRolePermissions);
 
-app.get("/api/platform/settings", authenticatePlatform, listSettings);
+app.get("/api/platform/settings", authenticatePlatform, cacheRoute({ name: "platform_settings", scope: "platform", deps: ["platform_settings"], ttl: 300 }), listSettings);
 app.put("/api/platform/settings", authenticatePlatform, updateSettings);
 
 // ============================================================
@@ -779,7 +812,7 @@ app.delete("/api/partner-auth/avatar", authPartner, deleteAvatar);
 // ============================================================
 // PARTNER DATA ROUTES (scoped to logged-in partner)
 // ============================================================
-app.get("/api/partner/dashboard", authPartner, getMyDashboard);
+app.get("/api/partner/dashboard", authPartner, cacheRoute({ name: "partner_dashboard", scope: "user", deps: ["plots", "payments", "notifications", "cows", "partners"], ttl: 60 }), getMyDashboard);
 
 app.get("/api/partner/cows", authPartner, getMyCows);
 
@@ -832,3 +865,19 @@ const server = app.listen(PORT, () => {
   startTrialDeadlineWatcher();
 });
 attachRealtime(server);
+
+// Graceful shutdown (SIGTERM / SIGINT): stop accepting connections, tell WebSocket clients to reconnect elsewhere,
+// let in-flight requests finish (SHUTDOWN_GRACE_MS, default 15 s), then close the database pool and the cache.
+// Exit code 0 = clean stop, 1 = forced after the grace period or a step failed.
+{
+  const graceMs = Number(process.env.SHUTDOWN_GRACE_MS) > 0 ? Number(process.env.SHUTDOWN_GRACE_MS) : 15000;
+  installSignalHandlers(createGracefulShutdown({
+    name: "api",
+    graceMs,
+    steps: [
+      { label: "stop accepting requests and finish active ones", run: async () => { closeRealtime(); await closeHttpServer(server, { forceAfterMs: Math.max(1000, graceMs - 3000) }); } },
+      { label: "close PostgreSQL pool", run: () => pool.end() },
+      { label: "close cache connection", run: () => shutdownCache() },
+    ],
+  }));
+}
